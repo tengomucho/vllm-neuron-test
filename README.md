@@ -4,16 +4,18 @@ Findings from setting up vLLM Neuron 0.29.0.1.2.0, the first release on the
 native PyTorch / `torch.compile` route (libtorch-neuronx-lite), and from
 prototyping the **Transformers modeling backend** in it. AWS Annapurna asked
 for that prototype, to match upstream vLLM's GPU experience
-(`--model-impl transformers`).
+(`--model-impl transformers`). The prototype has since been rebased on vLLM
+Neuron 0.32.0.1.3.0: sections 2.1 to 2.4 were measured on 0.29, and
+[2.5](#25-after-the-rebase-on-vllm-neuron-032) re-checks them on 0.32.
 
 - Host: a trn2.48xlarge container exposing 4 Neuron devices (16 logical
-  cores, LNC=2), Ubuntu 24.04 (glibc 2.39), driver 2.31.6, runtime 2.35.30, no
-  EFA devices visible.
+  cores, LNC=2), Ubuntu 24.04 (glibc 2.39), driver 2.31.6, runtime 2.35.30
+  (2.36.8 for 0.32), no EFA devices visible.
 - Prototype code: branch
   [`transformers-backend`](https://github.com/tengomucho/vllm-neuron/tree/transformers-backend)
   of the fork [`tengomucho/vllm-neuron`](https://github.com/tengomucho/vllm-neuron),
-  signed-off commits on top of upstream `main` (`fe7bf43`), checked out in
-  `~/Dev/vllm-neuron`
+  signed-off commits on top of upstream `main` (`9e66e52`, release
+  0.32.0.1.3.0), checked out in `~/Dev/vllm-neuron`
   ([diff against upstream](https://github.com/vllm-project/vllm-neuron/compare/main...tengomucho:vllm-neuron:transformers-backend)).
 
 ## TL;DR
@@ -43,6 +45,11 @@ for that prototype, to match upstream vLLM's GPU experience
   - 128k context: TTFT 67 s for 131k tokens, decode 48 ms/token, and
     14/15 needles found at 32k, 64k and 128k (5/5 at 128k). The KV cache
     takes 6.62 GiB per rank and holds 252,544 tokens.
+  - On 0.32: 4k decode at 36.8 ms/token and GSM8K 96/100. **Two 128k
+    sequences fit at once** with 2048-token chunks (59.3 ms per step, 1.69 GiB
+    free per rank), but one 128k sequence with 4096-token chunks needs its KV
+    cache capped to load (issue 19). See
+    [2.5](#25-after-the-rebase-on-vllm-neuron-032).
   - The prefill graph and the scratchpad it needs take 3.55 GiB per rank,
     which leaves 0.54 GiB free. Prefilling in 2048-token chunks instead of
     4096 frees 1.88 GiB, for a TTFT of 88 s instead of 67 s at 131k tokens.
@@ -52,8 +59,8 @@ for that prototype, to match upstream vLLM's GPU experience
   needs none of this host's workarounds. Its entrypoint is `vllm`, and it
   serves Qwen3-0.6B and LFM2.5-24B-A2B up to 128k context
   ([`scripts/serve_vllm.sh`](scripts/serve_vllm.sh)). It can pull its
-  compile cache from a public HF bucket: LFM2.5 at 128k then starts in 161 s
-  instead of 848 s. See [Docker image](#docker-image).
+  compile cache from a public HF bucket: LFM2.5 at 128k then starts in 180 s
+  instead of about 20 min. See [Docker image](#docker-image).
 - Speed: decode is 10-30% slower than the native NKI implementation at
   TinyLlama size, at both 256 and 2048 context. Attention uses plain PyTorch
   ops (but for segmented prefill), so NKI attention kernels are the next
@@ -75,15 +82,21 @@ for that prototype, to match upstream vLLM's GPU experience
 
 ## 1. Environment
 
-One venv (`.venv`), Python 3.14, torch **2.13.0** (pinned by `vllm==0.29.0`):
+One venv (`.venv`), Python 3.14, torch **2.13.0** (pinned by `vllm`):
 
-| package | version |
-|---|---|
-| vllm / vllm-neuron | 0.29.0 / 0.29.0.1.2.0 (editable, `~/Dev/vllm-neuron`) |
-| libtorch-neuronx-lite | 2.13.0.1.0.3112 |
-| torch-neuronx | 2.13.3.0.284 (only for the plain transformers test) |
-| neuronx-cc / nki | 2.28.7631.0 / 0.7.0 |
-| transformers / accelerate | 5.22.2 / 1.15.0 |
+| package | 0.29 (sections 2.1 to 2.4) | 0.32 (section 2.5, now installed) |
+|---|---|---|
+| vllm / vllm-neuron | 0.29.0 / 0.29.0.1.2.0 | 0.32.0 / 0.32.0.1.3.0 (editable, `~/Dev/vllm-neuron`) |
+| libtorch-neuronx-lite | 2.13.0.1.0.3112 | 2.13.0.1.0.4452 |
+| torch-neuronx | 2.13.3.0.284 | 2.13.3.0.284 (only for the plain transformers test) |
+| neuronx-cc / nki | 2.28.7631.0 / 0.7.0 | 2.29.16866.0 / 0.8.0 |
+| transformers / accelerate | 5.22.2 / 1.15.0 | 5.22.2 / 1.15.0 |
+| Neuron runtime / collectives / tools | 2.35.30 / 2.35.43 / 2.33.38 | 2.36.8 / 2.36.0 / 2.34.29 |
+
+This host's `/opt/aws/neuron` has an older runtime, so for 0.32 the three
+runtime packages were unpacked with `apt-get download` and `dpkg-deb -x`, and
+their `lib` and `bin` put on `LD_LIBRARY_PATH` and `PATH`. vLLM Neuron 0.32
+also needs `NEURON_LOGICAL_NC_CONFIG=2` here (issue 18).
 
 ```bash
 uv pip install --python .venv/bin/python \
@@ -93,6 +106,7 @@ uv pip install --python .venv/bin/python \
 python scripts/patch_glibc_verneed.py .venv/lib/python3.14/site-packages/torch_neuronx/_C.so  # issue 1
 source scripts/env.sh                         # issues 4, 5, 7
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0        # for vLLM processes only (issue 6)
+export NEURON_LOGICAL_NC_CONFIG=2             # 0.32 (issue 18)
 ```
 
 ### Docker image
@@ -103,21 +117,22 @@ Python keeps `libpython3.14.so` on the loader path, so neither the glibc patch
 (issue 1) nor `scripts/env.sh` is needed. The image holds:
 
 - the Neuron runtime, collectives and tools (`neuron-ls`, `neuron-top`), from
-  the `resolute` suite of the Neuron apt repo, at this host's versions. The
-  driver stays on the host;
-- the system Python 3.14 and a uv venv in `/opt/venv`, with the packages of
-  the table above. vllm-neuron comes from the fork's `transformers-backend`
+  the `resolute` suite of the Neuron apt repo, at the 0.32 versions of the
+  table above. The driver stays on the host;
+- the system Python 3.14 and a uv venv in `/opt/venv`, with the 0.32 packages
+  of the table above. vllm-neuron comes from the fork's `transformers-backend`
   branch;
 - `libpython3.14` and `libarchive13t64`, which torch_xla and neuronx-cc link
   but no package pulls in (issue 14);
-- `VLLM_NEURON_BACKEND=neuron_native`, `TORCH_DEVICE_BACKEND_AUTOLOAD=0` and
-  `NEURON_SKIP_EFA_AFFINITY=1` (issues 5 to 7);
+- `VLLM_NEURON_BACKEND=neuron_native`, `TORCH_DEVICE_BACKEND_AUTOLOAD=0`,
+  `NEURON_SKIP_EFA_AFFINITY=1` (issues 5 to 7) and
+  `NEURON_LOGICAL_NC_CONFIG=2` (issue 18);
 - the whole compile cache under `/root/.cache/neuron-compile` (see
   [Compile cache](#compile-cache));
 - an entrypoint that runs `vllm`, after pulling the compile cache from an HF
   bucket if `NEURON_COMPILE_CACHE_BUCKET` is set.
 
-It takes 12.2 GB, most of it the CUDA libraries that vLLM's torch pulls in.
+It takes 12.6 GB, most of it the CUDA libraries that vLLM's torch pulls in.
 
 [`scripts/serve_vllm.sh`](scripts/serve_vllm.sh) `[--warmup-bucket] <model_id>
 <tp> <max_model_len> [max_num_seqs] [vllm serve args...]` runs `vllm serve` in
@@ -139,8 +154,8 @@ the image, on port 8000:
 docker build -t vllm-neuron-transformers docker/
 # Optional: start from the graphs already compiled for the commands below.
 export NEURON_COMPILE_CACHE_BUCKET=hf://buckets/tengomucho/vllm-neuron-compile-cache
-# LFM2.5-24B-A2B, TP 4, 128k context, 1 sequence:
-scripts/serve_vllm.sh LiquidAI/LFM2.5-24B-A2B 4 131072
+# LFM2.5-24B-A2B, TP 4, 128k context, 1 sequence (KV cache capped, issue 19):
+scripts/serve_vllm.sh LiquidAI/LFM2.5-24B-A2B 4 131072 --num-gpu-blocks-override 4160
 # LFM2.5-24B-A2B, TP 4, 4k context, 4 sequences (the setup of 2.4):
 scripts/serve_vllm.sh LiquidAI/LFM2.5-24B-A2B 4 4096 4
 # Qwen3-0.6B, with the Transformers backend forced, TP 4, 256 tokens, 2 sequences:
@@ -162,7 +177,11 @@ docker run --rm -p 8000:8000 --shm-size=16g \
 
 For 128k, the script passes `--max-model-len 131072 --max-num-seqs 1` instead,
 and the `neuron_config` gets `"num_seqs_buckets": [1]` and
-`"decode_context_length_buckets": [32768, 65536]`.
+`"decode_context_length_buckets": [32768, 65536]`. On 0.32 the 128k command
+also needs `--num-gpu-blocks-override 4160`: 4160 blocks of 32 tokens hold
+133,120 tokens, one 128k sequence, instead of the 1.93 sequences of the
+default budget. Without it, the device runs out of memory while loading the
+graphs (issue 19).
 
 Once the server logs `Application startup complete`, send it a request:
 
@@ -225,33 +244,39 @@ can write to the bucket. The script then:
 
 ```bash
 NEURON_COMPILE_CACHE_BUCKET=hf://buckets/tengomucho/vllm-neuron-compile-cache \
-  scripts/serve_vllm.sh --warmup-bucket LiquidAI/LFM2.5-24B-A2B 4 131072
+  scripts/serve_vllm.sh --warmup-bucket LiquidAI/LFM2.5-24B-A2B 4 131072 --num-gpu-blocks-override 4160
 ```
+
+The sync only adds files: graphs of older versions stay in the bucket, and
+every start pulls them, until they are removed (`hf buckets rm`).
 
 #### Tests on this host
 
 This host's Docker daemon sees neither the host's files nor its network: the
 models went to named volumes, and the requests were sent from inside the
-container with `docker exec ... curl` (`-p` is untested). Each run started
+container with `docker exec` (`-p` is untested). Each run started
 `scripts/serve_vllm.sh` with the commands above and sent one chat completion
 ("What is the capital of France?"). The warm starts began from an empty
-compile-cache volume, without `HF_TOKEN`, and pulled the public bucket first
-(459 MB in 4 s). Start-up times leave out downloading the model, which was
+compile-cache volume and pulled the public bucket first (1.36 GiB on 0.32,
+459 MB on 0.29). Start-up times leave out downloading the model, which was
 already in the volume:
 
-| model | TP | cold start | warm start, from the bucket | answer |
+| model | TP | cold start, 0.29 | warm start from the bucket, 0.29 / 0.32 | answer |
 |---|---|---|---|---|
-| Qwen3-0.6B (`--model-impl transformers`) | 4 | 184 s | 64 s | reasons its way to Paris (cut at 64 tokens) |
-| LFM2.5-24B-A2B, 4k context, 4 sequences | 4 | 534 s | 132 s | "The capital of France is Paris.", after 50 tokens of reasoning |
-| LFM2.5-24B-A2B, 128k context, 1 sequence | 4 | 848 s | 161 s | same |
+| Qwen3-0.6B (`--model-impl transformers`) | 4 | 184 s | 64 s / 75 s | "The capital of France is **Paris**.", after its reasoning |
+| LFM2.5-24B-A2B, 4k context, 4 sequences | 4 | 534 s | 132 s / 136 s | same, after 50 tokens of reasoning |
+| LFM2.5-24B-A2B, 128k context, 1 sequence | 4 | 848 s | 161 s / 180 s | same |
+
+On 0.32, `--warmup-bucket` (compiling from scratch, one request, pushing)
+took 406 s for Qwen3-0.6B and 718 s for LFM2.5 at 4k. At 128k, compiling took
+about 19 min, in the run that then failed to load without the KV cap (issue
+19).
 
 At 128k, a 130,816-token prompt (a text repeated) took 67 s for 32 greedy
-tokens, the text that follows, as in [2.4](#24-a-24b-hybrid-moe-lfm25-24b-a2b).
-
-These runs predate the conv-state fix (issue 16), which changes the LFM2.5
-graphs: the bucket's LFM2.5 graphs no longer match, and an image built from
-the current branch compiles them again until they are pushed with
-`--warmup-bucket`.
+tokens on 0.29, the text that follows, as in
+[2.4](#24-a-24b-hybrid-moe-lfm25-24b-a2b). On 0.32, with the KV cap, a
+127,127-token prompt took 57.7 s for 32 greedy tokens, also the text that
+follows.
 
 `--warmup-bucket` was tested with Qwen3-0.6B, from an empty volume, against an
 empty prefix of the bucket. It compiled the graphs and pushed 29 files
@@ -504,6 +529,80 @@ takes 2.2 s.
 - The 130,816-token prompt (README.md repeated) is continued exactly: the 32
   greedy tokens are the README text that follows it.
 
+### 2.5 After the rebase on vLLM Neuron 0.32
+
+The branch was rebased on upstream `main` `9e66e52` (release 0.32.0.1.3.0:
+vLLM 0.32, Neuron SDK 2.34), with one conflict, in Model Runner V2's
+`load_model`. Two upstream changes matter to the backend:
+
+- 0.32 defaults to `NEURON_LOGICAL_NC_CONFIG=1`, so LFM2.5 at TP 4 needs it
+  set back to 2 (issue 18);
+- hybrid models (`is_hybrid`, LFM2.5) are forced onto Model Runner V2, where
+  0.29 ran them on V1. The backend works there unchanged. Non-hybrid MoE
+  models stay on V1.
+
+All runs below use LNC 2.
+
+**Small models** (part of the matrix of 2.3, same measure):
+
+| model | selected by | max fp32 logit gap |
+|---|---|---|
+| TinyLlama-1.1B, TP 1 / 2 / 4 | `--model-impl transformers` | 0.019 / 0.019 / 0.000 |
+| Qwen3-0.6B, TP 1 | `--model-impl transformers` | 0.111 |
+| Qwen3-0.6B, TP 1 | native | 0.000 |
+| granite-3.1-2b-instruct | auto fallback (V2) | 0.063 |
+| Qwen2.5-0.5B | auto fallback | 0.130 |
+| tiny-random Qwen3-MoE | auto fallback (V1) | 0.055 |
+
+The Qwen3 and Qwen2.5 gaps are above 2.3's, but HF's own bf16 run drifts
+from fp32 as much (on Qwen3 it diverges at token 2). The 17 CPU unit tests
+pass.
+
+**LFM2.5-24B-A2B, 4k context** (4 sequences, 4096-token chunks; the 0.29
+column is the first LFM2 version of 2.4):
+
+| | 0.32 | 0.29 |
+|---|---|---|
+| start-up, cold | 748 s | 335 s |
+| TTFT, 3968-token prompt | 0.88 s | 0.735 s |
+| decode, 1 sequence | 36.8 ms/token | 38.0 ms/token |
+| decode, 4 sequences | 108 tokens/s | 104 tokens/s |
+| KV cache | 252,544 tokens | 49,600 tokens |
+| GSM8K, first 100 | 96/100 | 93/100 |
+| tokens off fp32's argmax, vLLM / HF bf16 (final code, max_model_len 8192) | 12/128 / 13/128 | 12/128 / 12/128 |
+
+The largest gap to fp32 grew from 1.44 to 3.65 logits, on one token: after
+"The capital of France is", vLLM now writes " in" where fp32 has " Paris".
+Under fp32 the two are tied (-1.62 each), and the router's top-k at that
+position has margins of about 1e-4 at scores of about 0.09, below bf16's
+resolution. The output does not change with batching or with what the cache
+held before, so this is bf16 routing, not the backend. Computing the router
+in fp32 would remove it.
+
+**LFM2.5-24B-A2B, 128k context:**
+
+- One sequence with 4096-token chunks runs out of device memory at load with
+  the default KV budget (issue 19). With `--num-gpu-blocks-override 4160` it
+  serves: in the Docker image, a 127,127-token prompt and 32 greedy tokens
+  took 57.7 s (TTFT 67 s for 130,816 tokens on 0.29).
+- **Two sequences of 128k fit** with 2048-token chunks and
+  `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.32`:
+
+  | per rank | |
+  |---|---|
+  | KV cache | 7.07 GiB, 269,408 tokens (2.06 × 128k) |
+  | weights / scratchpad | 13.09 GiB / 768 MiB |
+  | prefill graph, decode graphs (per physical core) | 233 MiB, 27 / 36 / 54 MiB |
+  | free | 1.69 of 24 GiB |
+  | start-up, cold | 1317 s |
+  | TTFT, 130,816-token prompt | 76.4 s (0.29: 87.7 s with 2048-token chunks) |
+  | decode, 1 sequence | 58.2 ms/token |
+  | decode, 2 sequences of 130,816 tokens | 59.3 ms/step, 33.7 tokens/s, no preemption |
+
+  The 0.32 compiler makes the 2048-token prefill graph and the scratchpad
+  much smaller than 0.29 did (558 MiB and 1,152 MiB per rank there). Two
+  sequences with 4096-token chunks were not tried.
+
 ## 3. Design
 
 On GPU, vLLM's Transformers backend builds the HF model with
@@ -637,7 +736,10 @@ The commits are on the
    it.
 3. vllm-neuron pins `transformers<5.18.0`, which only guards video-processor
    parsing. It is overridden to 5.22.2 here, which the Transformers backend
-   wants anyway.
+   wants anyway. In 0.32 the pin stays, now because newer releases make image
+   processing slower on the host (huggingface/transformers#50100). Dense
+   models work through the backend on 5.17, but the LFM2 and MoE paths need
+   a newer transformers: 6 of the 17 CPU unit tests fail on 5.17.
 4. `torch_xla`'s `_XLAC`, pulled in by libtorch-neuronx-lite, links
    `libpython3.14.so`. With interpreters that keep it off the loader path
    (uv-managed Pythons), workers fail at start-up. Fix: add the interpreter's
@@ -735,11 +837,31 @@ The commits are on the
     is 1.55 GiB of the 1.7 and sets the size of the scratchpad, and both
     shrink with the prefill chunk (see
     [2.4](#24-a-24b-hybrid-moe-lfm25-24b-a2b)).
+18. **vLLM Neuron 0.32 defaults to one logical core per physical core**
+    (`NEURON_LOGICAL_NC_CONFIG=1`; 0.29 used 2). A rank then has 12 GiB of
+    HBM instead of 24, and LFM2.5-24B-A2B at TP 4 (13 GiB of weights per rank)
+    fails while moving the model to the device (`nrt_tensor_allocate
+    status=4`). Set `NEURON_LOGICAL_NC_CONFIG=2`, as the Dockerfile does. To
+    run on a subset of the cores, `NEURON_VISIBLE_DEVICES` takes ranges of
+    logical cores (`8-11` at LNC 2); `NEURON_RT_VISIBLE_CORES` is refused with
+    the multiprocessing executor.
+19. **On 0.32, LFM2.5-24B-A2B at 128k no longer fits with the default KV
+    budget.** Each rank loads two prefill graphs for 4096-token chunks, about
+    700 MB per physical core each, where 0.29 loaded one. With the 6.62 GiB
+    KV cache of the default budget, a rank reaches 23.96 of its 24 GiB while
+    loading the graphs, and the next one fails (`Failed to allocate ...
+    usage: model code`, `Failed to load NN`). One sequence of 128k needs
+    3.44 GiB of KV cache: `--num-gpu-blocks-override 4160` (133,120 tokens)
+    leaves room for the graphs. 2048-token chunks fit too, even with the
+    default budget raised for two sequences (see
+    [2.5](#25-after-the-rebase-on-vllm-neuron-032)). Like issue 17, the budget
+    does not count the graphs.
 
 ## 5. Reproduce
 
 ```bash
 cd ~/Dev/vllm-test && source scripts/env.sh && export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+export NEURON_LOGICAL_NC_CONFIG=2  # on 0.32 (issue 18)
 cd scripts
 # Transformers backend forced on an architecture vllm-neuron implements:
 python vllm_offline.py --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --model-impl transformers --tp 2 --out /tmp/out.json
@@ -770,7 +892,7 @@ env -u TORCH_DEVICE_BACKEND_AUTOLOAD NEURON_RT_VISIBLE_CORES=8 python run_qwen3_
 # Docker image, from ~/Dev/vllm-test (more in 1, Docker image):
 docker build -t vllm-neuron-transformers docker/
 NEURON_COMPILE_CACHE_BUCKET=hf://buckets/tengomucho/vllm-neuron-compile-cache \
-  scripts/serve_vllm.sh LiquidAI/LFM2.5-24B-A2B 4 131072
+  scripts/serve_vllm.sh LiquidAI/LFM2.5-24B-A2B 4 131072 --num-gpu-blocks-override 4160
 ```
 
 ## 6. Gaps and next steps
@@ -806,5 +928,9 @@ NEURON_COMPILE_CACHE_BUCKET=hf://buckets/tengomucho/vllm-neuron-compile-cache \
 - **Not covered**: multimodal (`TransformersMultiModalForCausalLM`), pooling,
   speculative decoding, quantization, LoRA, and prefix caching on device.
 - **Upstreaming**: the partner asked for a working prototype on a fork first,
-  then a discussion of the PR and integration process. The fork is published;
-  no PR is open yet.
+  then a discussion of the PR and integration process. The fork is published
+  and rebased on 0.32.0.1.3.0; no PR is open yet. Before one:
+  - upstream's `CONTRIBUTING.md` asks for an issue or feature request before
+    significant framework changes;
+  - the `transformers<5.18` pin (issue 3) has to be raised for the LFM2 and
+    MoE paths, or those paths skipped on older versions.
