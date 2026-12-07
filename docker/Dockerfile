@@ -28,9 +28,9 @@ RUN apt-get update \
       > /etc/apt/sources.list.d/neuron.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      aws-neuronx-runtime-lib=2.35.30.0-d2725ccb8 \
-      aws-neuronx-collectives=2.35.43.0-354ad3064 \
-      aws-neuronx-tools=2.33.38.0-f874d5618 \
+      aws-neuronx-runtime-lib=2.36.8.0-bc66b3e06 \
+      aws-neuronx-collectives=2.36.0.0-b015ace79 \
+      aws-neuronx-tools=2.34.29.0-c71b80fa5 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /usr/local/bin/uv
@@ -55,9 +55,9 @@ RUN echo "transformers==5.22.2" > /tmp/overrides.txt \
       --override /tmp/overrides.txt \
       "vllm-neuron @ git+${VLLM_NEURON_REPO}@${VLLM_NEURON_REF}" \
       torch-neuronx==2.13.3.0.284 \
-      libtorch-neuronx-lite==2.13.0.1.0.3112 \
-      neuronx-cc==2.28.7631.0 \
-      nki==0.7.0 \
+      libtorch-neuronx-lite==2.13.0.1.0.4452 \
+      neuronx-cc==2.29.16866.0 \
+      nki==0.8.0 \
       transformers==5.22.2 \
       accelerate==1.15.0 \
  && rm /tmp/overrides.txt
@@ -67,10 +67,14 @@ RUN echo "transformers==5.22.2" > /tmp/overrides.txt \
 # - TORCH_DEVICE_BACKEND_AUTOLOAD=0: keeps torch-neuronx from loading in vLLM
 #   (issue 6); unset it to run plain torch-neuronx scripts;
 # - NEURON_SKIP_EFA_AFFINITY=1: without EFA devices in the container, workers
-#   fail on the EFA CPU-affinity setup (issue 5); set it to 0 when passing them.
+#   fail on the EFA CPU-affinity setup (issue 5); set it to 0 when passing them;
+# - NEURON_LOGICAL_NC_CONFIG=2: vLLM Neuron 0.32 defaults to 1 logical core per
+#   physical one, which halves the HBM per rank: LFM2.5-24B at TP 4 no longer
+#   fits at load. 2 was the default before 0.32.
 ENV VLLM_NEURON_BACKEND=neuron_native \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
-    NEURON_SKIP_EFA_AFFINITY=1
+    NEURON_SKIP_EFA_AFFINITY=1 \
+    NEURON_LOGICAL_NC_CONFIG=2
 
 # The compile cache spans three directories that point to one another (issue
 # 15): vLLM Neuron's compiled graphs, their NEFFs, and the NKI kernel binaries
